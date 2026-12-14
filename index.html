@@ -40,6 +40,8 @@
   .big { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .top { display: grid; grid-template-columns: auto 1fr; gap: 12px; align-items: center; }
   canvas { width: 100%; height: 220px; display: block; touch-action: pan-y; }
+  canvas#cvOut { height: 320px; }
+  .note { color: var(--muted); font-size: 12px; align-self: center; }
   .legend { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
   .legend label { display: inline-flex; gap: 6px; align-items: center; padding: 6px 10px; border: 1px solid var(--line);
                   border-radius: 16px; user-select: none; font-size: 13px; }
@@ -64,7 +66,7 @@
   #dfuMsg { color: var(--muted); min-height: 1.4em; }
   #dfuCmd { width: 80px; }
   .warn { color: var(--err); background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px; padding: 10px; display: none; }
-  @media (min-width: 760px) { .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; } canvas { height: 260px; } }
+  @media (min-width: 760px) { .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; } canvas { height: 260px; } canvas#cvOut { height: 400px; } }
 </style>
 </head>
 <body>
@@ -88,7 +90,7 @@
         <div class="big"><span id="dlyNow">–</span><small style="font-size:14px;color:var(--muted)"> ms</small></div>
       </div>
       <table>
-        <thead><tr><th>CH</th><th>입력</th><th>딜레이</th></tr></thead>
+        <thead><tr><th>CH</th><th>입력</th><th>딜레이</th><th>전류 A</th></tr></thead>
         <tbody id="valBody"></tbody>
       </table>
     </div>
@@ -115,8 +117,8 @@
       <canvas id="cvIn"></canvas>
       <div class="legend" id="legIn"></div>
     </div>
-    <div class="card">
-      <h2>딜레이 출력 (실 솔레노이드) <small id="outInfo"></small></h2>
+    <div class="card" style="grid-column:1/-1">
+      <h2>딜레이 출력 (실 솔레노이드) · 전압 / 전류 <small id="outInfo"></small></h2>
       <canvas id="cvOut"></canvas>
       <div class="legend" id="legOut"></div>
     </div>
@@ -179,7 +181,7 @@
 <script>
 "use strict";
 /* ---- Data format from firmware (UART2 -> HC-04, 115200):
- *   dly,FL,FR,RL,RR,dFL,dFR,dRL,dRR\r\n   values = ADC pin voltage [V], one line per 11 ms
+ *   dly,FL,FR,RL,RR,dFL,dFR,dRL,dRR[,iFL,iFR,iRL,iRR]\r\n   V = ADC pin voltage, i = real solenoid current [mA]; one line per 11 ms
  * Commands: "DLYn" (0..199), "DLY" (query), "ON", "OFF" -- each ends with \r\n.
  * Android: Chrome connects over Bluetooth Classic SPP (RFCOMM) via Web Serial.
  *          Pair the HC module in Android Bluetooth settings first. */
@@ -191,13 +193,17 @@ const CH = [
 ];
 const SOL_SCALE = 3.7;          /* 27K/10K divider -> solenoid voltage */
 const ADC_FS = 3.3;
+const CUR_SCALE = 0.001;        /* firmware current unit mA -> A */
+const CUR_MAX = 2.5;            /* current axis: 0 .. CUR_MAX [A] */
+const CUR_FRAC = 0.50;          /* share of the output chart height for the current axis */
 const SAMPLE_MS = 11;           /* ADC_UART2_OUT_EVERY = 11 x 1 ms */
 const RING = 8192;              /* > 60 s / 11 ms */
 const CSV_MAX = 2000000;
 
 const st = {
-  t: new Float64Array(RING), v: Array.from({ length: 8 }, () => new Float32Array(RING)),
-  head: 0, n: 0, total: 0, bad: 0, dly: null, paused: false,
+  t: new Float64Array(RING), v: Array.from({ length: 12 }, () => new Float32Array(RING)),
+  /* v[0..3] input V, v[4..7] delayed V, v[8..11] current A (NaN if not sent) */
+  head: 0, n: 0, total: 0, bad: 0, dly: null, paused: false, hasCur: false,
   show: [true, true, true, true], csv: [], rateCnt: 0, dirty: true,
 };
 
@@ -212,6 +218,12 @@ for (const legId of ["legIn", "legOut"]) {
     lb.innerHTML = `<input type="checkbox" checked data-i="${i}"><span class="sw" style="background:${c.color}"></span>${legId === "legOut" ? "d" : ""}${c.key}`;
     leg.appendChild(lb);
   });
+  if (legId === "legOut") {
+    const nt = document.createElement("span");
+    nt.className = "note";
+    nt.textContent = `위 ${Math.round((1 - CUR_FRAC) * 100)}%: 전압 (실선) · 아래 ${Math.round(CUR_FRAC * 100)}%: 전류 0~${CUR_MAX} A (점선)`;
+    leg.appendChild(nt);
+  }
 }
 document.querySelectorAll(".legend input").forEach(cb => cb.addEventListener("change", e => {
   const i = +e.target.dataset.i;
@@ -222,7 +234,7 @@ document.querySelectorAll(".legend input").forEach(cb => cb.addEventListener("ch
 const valBody = $("valBody");
 CH.forEach((c, i) => {
   const tr = document.createElement("tr");
-  tr.innerHTML = `<td><span class="sw" style="background:${c.color}"></span> ${c.key}</td><td id="vi${i}">–</td><td id="vo${i}">–</td>`;
+  tr.innerHTML = `<td><span class="sw" style="background:${c.color}"></span> ${c.key}</td><td id="vi${i}">–</td><td id="vo${i}">–</td><td id="ic${i}">–</td>`;
   valBody.appendChild(tr);
 });
 
@@ -231,7 +243,7 @@ function onLine(raw) {
   const line = raw.trim();
   if (!line) return;
   const f = line.split(",");
-  if (f.length === 9 && /^\d+$/.test(f[0])) {
+  if ((f.length === 9 || f.length === 13) && /^\d+$/.test(f[0])) {   /* 13 = + iFL,iFR,iRL,iRR [mA] */
     const nums = f.map(Number);
     if (nums.every(Number.isFinite)) { addSample(nums); return; }
   }
@@ -250,6 +262,9 @@ function addSample(nums) {
   const h = st.head;
   st.t[h] = tSec;
   for (let k = 0; k < 8; k++) st.v[k][h] = nums[k + 1];
+  const cur = nums.length === 13;     /* 9-field line: no current */
+  if (cur) st.hasCur = true;
+  for (let k = 0; k < 4; k++) st.v[8 + k][h] = cur ? nums[9 + k] * CUR_SCALE : NaN;
   st.head = (h + 1) % RING;
   if (st.n < RING) st.n++;
   st.dirty = true;
@@ -546,7 +561,7 @@ if ("serial" in navigator) {
 }
 
 /* ---------- demo (no hardware) ---------- */
-let demo = null, demoDly = 50, demoHist = [];
+let demo = null, demoDly = 50, demoHist = [], demoCur = [0, 0, 0, 0];
 function startDemo() {
   if (port) return;
   if (demo) { stopDemo(); return; }
@@ -563,7 +578,10 @@ function startDemo() {
       if (demoHist.length > 400) demoHist.shift();
       const back = Math.round(demoDly / SAMPLE_MS);
       const old = demoHist[Math.max(0, demoHist.length - 1 - back)];
-      onLine([demoDly, ...inp, ...old].map((x, i) => i ? x.toFixed(3) : x).join(","));
+      /* solenoid current: V_sol / 5 ohm with a first-order lag (tau ~ 30 ms), in mA */
+      demoCur = demoCur.map((a, c) => a + (old[c] * SOL_SCALE / 5 - a) * (SAMPLE_MS / 30));
+      const mA = demoCur.map(a => Math.round(a * 1000));
+      onLine([demoDly, ...inp.map(x => x.toFixed(3)), ...old.map(x => x.toFixed(3)), ...mA].join(","));
     }
   }, 22);
   setStatus("ok", "데모");
@@ -571,7 +589,7 @@ function startDemo() {
 }
 function stopDemo() {
   if (!demo) return;
-  clearInterval(demo); demo = null; demoHist = [];
+  clearInterval(demo); demo = null; demoHist = []; demoCur = [0, 0, 0, 0];
   setStatus("", "연결 안 됨");
   setConnected(false);
 }
@@ -606,10 +624,10 @@ $("btnPause").onclick = () => {
   $("btnPause").textContent = st.paused ? "재개" : "일시정지";
   $("btnPause").classList.toggle("on", st.paused);
 };
-$("btnClear").onclick = () => { st.n = 0; st.head = 0; st.csv = []; st.bad = 0; st.dirty = true; };
+$("btnClear").onclick = () => { st.n = 0; st.head = 0; st.csv = []; st.bad = 0; st.hasCur = false; st.dirty = true; };
 $("btnCsv").onclick = () => {
   if (!st.csv.length) { log("저장할 데이터가 없습니다", "err"); return; }
-  const head = "time_s,dly_ms,FL,FR,RL,RR,dFL,dFR,dRL,dRR  (ADC pin V; solenoid V = x3.7)\r\n";
+  const head = "time_s,dly_ms,FL,FR,RL,RR,dFL,dFR,dRL,dRR,iFL,iFR,iRL,iRR  (ADC pin V; solenoid V = x3.7; i = solenoid current mA)\r\n";
   const blob = new Blob([head + st.csv.join("\r\n") + "\r\n"], { type: "text/csv" });
   const a = document.createElement("a");
   const d = new Date(), p = n => String(n).padStart(2, "0");
@@ -639,7 +657,7 @@ setInterval(() => {
 }, 1000);
 
 /* ---------- drawing ---------- */
-function drawChart(cv, base, infoEl) {
+function drawChart(cv, base, infoEl, withCur) {
   const dpr = window.devicePixelRatio || 1;
   const W = cv.clientWidth, H = cv.clientHeight;
   if (!W || !H) return;
@@ -650,11 +668,17 @@ function drawChart(cv, base, infoEl) {
 
   const sc = $("unit").value === "sol" ? SOL_SCALE : 1;
   const win = +$("win").value;
-  const L = 36, R = 6, T = 6, B = 20, pw = W - L - R, ph = H - T - B;
+  const L = 36, R = 6, T = 6, B = 20, pw = W - L - R, phAll = H - T - B;
+  /* output chart: voltage on top (1 - CUR_FRAC), current 0..CUR_MAX A at the bottom (CUR_FRAC) */
+  const GAP = withCur ? 8 : 0;
+  const phI = withCur ? Math.round(phAll * CUR_FRAC) - GAP : 0;
+  const ph = phAll - phI - GAP;          /* voltage region height */
+  const TI = T + ph + GAP;               /* current region top */
 
   const n = st.n, newest = (st.head - 1 + RING) % RING;
   const tEnd = n ? st.t[newest] : win, tStart = tEnd - win;
 
+  const k = sc;
   let yMin = 0, yMax = ADC_FS * sc;
   if ($("yMode").value === "auto" && n) {
     let lo = Infinity, hi = -Infinity;
@@ -662,7 +686,7 @@ function drawChart(cv, base, infoEl) {
       const idx = (newest - j + RING) % RING;
       if (st.t[idx] < tStart) break;
       for (let c = 0; c < 4; c++) if (st.show[c]) {
-        const y = st.v[base + c][idx] * sc; if (y < lo) lo = y; if (y > hi) hi = y;
+        const y = st.v[base + c][idx] * k; if (y < lo) lo = y; if (y > hi) hi = y;
       }
     }
     if (lo < hi) { const pad = (hi - lo) * 0.1 || 0.1; yMin = lo - pad; yMax = hi + pad; }
@@ -679,36 +703,60 @@ function drawChart(cv, base, infoEl) {
     g.beginPath(); g.moveTo(L, py); g.lineTo(L + pw, py); g.stroke();
     g.fillText(fmt(y, yStep), L - 4, py);
   }
+  /* current axis grid: 0 .. CUR_MAX A (coarser steps when the region is short) */
+  const YI = a => TI + (1 - a / CUR_MAX) * phI;
+  if (withCur) {
+    const iStep = niceStep(CUR_MAX / (phI < 70 ? 2.5 : 5));
+    for (let a = 0; a <= CUR_MAX + 1e-9; a += iStep) {
+      const py = Math.round(YI(a)) + 0.5;
+      g.beginPath(); g.moveTo(L, py); g.lineTo(L + pw, py); g.stroke();
+      g.fillText(fmt(a, iStep), L - 4, py);
+    }
+    /* unit tags */
+    g.save(); g.font = "bold 10px system-ui, sans-serif"; g.textAlign = "left"; g.textBaseline = "top";
+    g.fillText(sc === 1 ? "V (ADC)" : "V", L + 4, T + 3);
+    g.fillText("A", L + 4, TI + 3);
+    g.restore();
+  }
+  const yBottom = withCur ? TI + phI : T + ph;
   const xStep = niceStep(win / Math.max(3, Math.floor(pw / 70)));
   g.textAlign = "center"; g.textBaseline = "top";
   for (let t = Math.ceil(tStart / xStep) * xStep; t <= tEnd + 1e-9; t += xStep) {
     const px = Math.round(X(t)) + 0.5;
     g.beginPath(); g.moveTo(px, T); g.lineTo(px, T + ph); g.stroke();
-    g.fillText(fmt(t, xStep) + "s", px, T + ph + 4);
+    if (withCur) { g.beginPath(); g.moveTo(px, TI); g.lineTo(px, TI + phI); g.stroke(); }
+    g.fillText(fmt(t, xStep) + "s", px, yBottom + 4);
   }
   g.strokeStyle = "#c7ccd3"; g.strokeRect(L + 0.5, T + 0.5, pw, ph);
+  if (withCur) g.strokeRect(L + 0.5, TI + 0.5, pw, phI);
 
-  g.save(); g.beginPath(); g.rect(L, T, pw, ph); g.clip();
-  g.lineWidth = 1.5; g.lineJoin = "round";
   /* decimate: at most ~2 points per CSS pixel */
   const visible = Math.min(n, Math.ceil(win * 1000 / SAMPLE_MS) + 5);
   const stride = Math.max(1, Math.floor(visible / (pw * 2)));
-  for (let c = 0; c < 4; c++) {
-    if (!st.show[c] || !n) continue;
-    g.strokeStyle = CH[c].color; g.beginPath();
-    let first = true;
-    for (let j = Math.min(n - 1, visible); j >= 0; j -= (j > stride ? stride : 1)) {
-      const idx = (newest - j + RING) % RING;
-      if (st.t[idx] < tStart - 0.05) continue;
-      const px = X(st.t[idx]), py = Y(st.v[base + c][idx] * sc);
-      if (first) { g.moveTo(px, py); first = false; } else g.lineTo(px, py);
-      if (j === 0) break;
+  const trace = (arr, scale, Yf, top, height, dash) => {
+    g.save(); g.beginPath(); g.rect(L, top, pw, height); g.clip();
+    g.lineWidth = 1.5; g.lineJoin = "round"; g.setLineDash(dash);
+    for (let c = 0; c < 4; c++) {
+      if (!st.show[c] || !n) continue;
+      g.strokeStyle = CH[c].color; g.beginPath();
+      let first = true;
+      for (let j = Math.min(n - 1, visible); j >= 0; j -= (j > stride ? stride : 1)) {
+        const idx = (newest - j + RING) % RING;
+        if (st.t[idx] < tStart - 0.05) { if (j === 0) break; continue; }
+        const v = st.v[arr + c][idx];
+        if (Number.isNaN(v)) { first = true; if (j === 0) break; continue; }   /* gap: no current in this line */
+        const px = X(st.t[idx]), py = Yf(v * scale);
+        if (first) { g.moveTo(px, py); first = false; } else g.lineTo(px, py);
+        if (j === 0) break;
+      }
+      g.stroke();
     }
-    g.stroke();
-  }
-  g.restore();
+    g.restore();
+  };
+  trace(base, k, Y, T, ph, []);
+  if (withCur) trace(8, 1, YI, TI, phI, [5, 3]);
 
-  infoEl.textContent = n ? "" : "데이터 없음";
+  infoEl.textContent = !n ? "데이터 없음" : withCur && !st.hasCur ? "전류 값 없음 (펌웨어 확인)" : "";
 }
 function niceStep(raw) {
   const p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
@@ -722,8 +770,8 @@ function frame(ts) {
   if (st.dirty && ts - lastDraw > 30) {
     lastDraw = ts;
     st.dirty = false;
-    drawChart($("cvIn"), 0, $("inInfo"));
-    drawChart($("cvOut"), 4, $("outInfo"));
+    drawChart($("cvIn"), 0, $("inInfo"), false);
+    drawChart($("cvOut"), 4, $("outInfo"), true);
     const sc = $("unit").value === "sol" ? SOL_SCALE : 1;
     $("unitLbl").textContent = sc === 1 ? "ADC 핀 V" : "솔레노이드 V";
     if (st.n) {
@@ -731,6 +779,8 @@ function frame(ts) {
       for (let c = 0; c < 4; c++) {
         $("vi" + c).textContent = (st.v[c][idx] * sc).toFixed(sc === 1 ? 3 : 2);
         $("vo" + c).textContent = (st.v[c + 4][idx] * sc).toFixed(sc === 1 ? 3 : 2);
+        const a = st.v[c + 8][idx];
+        $("ic" + c).textContent = Number.isNaN(a) ? "–" : a.toFixed(3);
       }
     }
   }
